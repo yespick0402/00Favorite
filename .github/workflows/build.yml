@@ -343,7 +343,6 @@ jobs:
           assert 'FavoriteStillImageConverter.convert(file, to: ext' in wheel
           assert 'try fm.moveItem(at: temp, to: dest)' in source
           assert '(actualType as String) == uti' in source
-          assert 'CGImageSourceCreateThumbnailWithTransform: true' not in source
           assert 'kCGImageSourceCreateThumbnailWithTransform: true' in source
           assert 'try? fm.removeItem(at: input)' not in source
           print('HIF alias recognition, shared image routing and verified output: PASS')
