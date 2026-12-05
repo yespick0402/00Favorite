@@ -573,7 +573,7 @@ class AppState: ObservableObject {
     
     func updateItems() {
         let ext = firstFileExtension
-        let imageExts = ["png", "jpg", "jpeg", "heic", "webp", "tiff", "bmp", "gif", "avif", "arw", "cr2", "cr3", "nef", "dng", "orf", "raf"]
+        let imageExts = FavoriteImageFormats.extensions
         let videoExts = ["mp4", "mov", "mkv", "avi", "webm", "m4v"]
         let audioExts = ["mp3", "m4a", "wav", "flac", "ogg", "aac", "aiff", "caf"]
         var baseItems: [WheelItem] = []
@@ -724,7 +724,8 @@ class FileSizeEstimator {
         }
         let weights: [String: Double] = [
             "bmp": 3.2, "tiff": 2.4, "png": 1.0, "pdf": 0.95,
-            "jpg": 0.36, "jpeg": 0.36, "heic": 0.22, "webp": 0.25,
+            "jpg": 0.36, "jpeg": 0.36, "jpe": 0.36, "jfif": 0.36,
+            "heic": 0.22, "heif": 0.22, "hif": 0.22, "webp": 0.25, "tif": 2.4,
             "icns": 0.45, "zip": 0.72, "targz": 0.68
         ]
         let srcW = weights[srcExt] ?? 1.0
@@ -1159,6 +1160,12 @@ class FileProcessor {
     
     // 수백~수천 개 파일 일괄 포맷 변환 시 백그라운드 큐에서 순차적으로 메모리 누수 없이 변환
     static func batchConvertFiles(_ files: [URL], to ext: String, qualityPercent: Double) {
+        // CONVERT image wheels use a single verified native still-image engine.
+        if let first = files.first, FavoriteImageFormats.isImage(first),
+           FavoriteImageFormats.outputExtensions.contains(ext.lowercased()) {
+            batchConvertStillImages(files, to: ext, qualityPercent: qualityPercent)
+            return
+        }
         if files.count == 1, let first = files.first {
             convertFile(first, to: ext, qualityPercent: qualityPercent)
             return
@@ -1192,7 +1199,47 @@ class FileProcessor {
         }
     }
     
+    private static func batchConvertStillImages(_ files: [URL], to ext: String, qualityPercent: Double) {
+        let jobID = JobProgressManager.shared.startJob(title: "\(ext.uppercased()) 이미지 변환 (\(files.count)장)")
+        let encoder = ffmpegPath
+        let quality = max(0.01, min(1, qualityPercent / 100))
+        DispatchQueue.global(qos: .userInitiated).async {
+            var success = 0
+            var failures: [String] = []
+            for (index, file) in files.enumerated() {
+                autoreleasepool {
+                    do {
+                        _ = try FavoriteStillImageConverter.convert(file, to: ext, quality: quality, ffmpeg: encoder)
+                        success += 1
+                    } catch {
+                        failures.append("\(file.lastPathComponent): \(error.localizedDescription)")
+                    }
+                }
+                JobProgressManager.shared.updateJob(id: jobID,
+                    progress: Double(index + 1) / Double(max(files.count, 1)))
+            }
+            let count = success
+            let errors = failures
+            DispatchQueue.main.async {
+                JobProgressManager.shared.finishJob(id: jobID)
+                showToast("\(ext.uppercased()) 변환: 성공 \(count)장 · 실패 \(errors.count)장")
+                if !errors.isEmpty {
+                    let alert = NSAlert()
+                    alert.messageText = "이미지 변환 안내"
+                    alert.informativeText = errors.prefix(10).joined(separator: "\n") +
+                        (errors.count > 10 ? "\n외 \(errors.count - 10)개" : "")
+                    alert.alertStyle = .warning
+                    alert.runModal()
+                }
+            }
+        }
+    }
+
     static func convertFile(_ file: URL, to ext: String, qualityPercent: Double = 92.0) {
+        if FavoriteImageFormats.isImage(file), FavoriteImageFormats.outputExtensions.contains(ext.lowercased()) {
+            batchConvertStillImages([file], to: ext, qualityPercent: qualityPercent)
+            return
+        }
         if ext == "zip" {
             let out = uniqueOutputURL(for: file, newExt: "zip")
             runShell("/usr/bin/ditto", args: ["-c", "-k", "--sequesterRsrc", file.path, out.path]) { _ in
