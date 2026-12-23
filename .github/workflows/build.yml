@@ -361,9 +361,9 @@ jobs:
           assert 'axResolveCount += 1' in release
           assert 'CGEvent.tapCreate' not in drag
           assert 'panel.ignoresMouseEvents = true' in drag
-          Path('/tmp/FavoriteDragGeometry.swift').write_text('import Foundation\n' + 'enum FavoriteDragGeometry {' + geometry)
+          Path('/tmp/FavoriteDragGeometry.swift').write_text('import Foundation\nimport CoreGraphics\n' + 'enum FavoriteDragGeometry {' + geometry + '\n' + Path('tests/MagnetDragIsolationTests.swift').read_text())
           PY_S4
-          swiftc /tmp/FavoriteDragGeometry.swift tests/MagnetDragIsolationTests.swift -target arm64-apple-macos14.0 -o /tmp/favorite-drag-tests
+          swiftc -parse-as-library /tmp/FavoriteDragGeometry.swift -target arm64-apple-macos14.0 -o /tmp/favorite-drag-tests
           /tmp/favorite-drag-tests
 
       - name: Verify image conversion routing and HEIF aliases
