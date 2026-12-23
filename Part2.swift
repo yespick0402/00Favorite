@@ -2642,71 +2642,34 @@ final class FavoriteWindowSnap {
         let originalFrame: CGRect
     }
 
-    // S2R1: Chrome 등의 AX hit-test는 자식 컨트롤을 돌려줄 수 있습니다.
-    // 먼저 현재 위치의 창을 찾고, 실패하면 맨 앞 앱의 포커스/주 창에서 검증합니다.
-    func candidateForTitlebarDrag(at pointer: CGPoint) -> DraggedWindow? {
-        guard isEnabled, AXIsProcessTrusted() else { return nil }
-        let system = AXUIElementCreateSystemWide()
-        var hit: AXUIElement?
-        let axY = Float(primaryScreenTop - pointer.y)
-        if AXUIElementCopyElementAtPosition(system, Float(pointer.x), axY, &hit) == .success,
-           let first = hit {
-            var element: AXUIElement? = first
-            for _ in 0..<20 {
-                guard let current = element else { break }
-                if stringAttribute(current, name: kAXRoleAttribute as CFString) == (kAXWindowRole as String),
-                   let candidate = verifiedDragCandidate(current, at: pointer) {
-                    return candidate
-                }
-                var windowRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(current, kAXWindowAttribute as CFString, &windowRef) == .success,
-                   let raw = windowRef, CFGetTypeID(raw) == AXUIElementGetTypeID(),
-                   let candidate = verifiedDragCandidate(raw as! AXUIElement, at: pointer) {
-                    return candidate
-                }
-                var parentRef: CFTypeRef?
-                guard AXUIElementCopyAttributeValue(current, kAXParentAttribute as CFString, &parentRef) == .success,
-                      let rawParent = parentRef, CFGetTypeID(rawParent) == AXUIElementGetTypeID() else { break }
-                element = rawParent as! AXUIElement
-            }
-        }
-        // hit-test가 AXTabGroup 같은 요소만 반환하거나 타임아웃되어도, 현재 포커스된
-        // 표준 창의 실제 테두리와 포인터 위치를 검사하여 후보를 확보할 수 있습니다.
-        guard let front = NSWorkspace.shared.frontmostApplication,
-              front.activationPolicy == .regular,
-              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
-        let app = AXUIElementCreateApplication(front.processIdentifier)
-        AXUIElementSetMessagingTimeout(app, 0.35)
-        for name in [kAXFocusedWindowAttribute as CFString, kAXMainWindowAttribute as CFString] {
-            var windowRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(app, name, &windowRef) == .success,
-               let raw = windowRef, CFGetTypeID(raw) == AXUIElementGetTypeID(),
-               let candidate = verifiedDragCandidate(raw as! AXUIElement, at: pointer) {
-                return candidate
-            }
-        }
-        return nil
-    }
-
-    private func verifiedDragCandidate(_ window: AXUIElement, at pointer: CGPoint) -> DraggedWindow? {
-        guard stringAttribute(window, name: kAXRoleAttribute as CFString) == (kAXWindowRole as String) else { return nil }
-        if let subrole = stringAttribute(window, name: kAXSubroleAttribute as CFString),
-           subrole != (kAXStandardWindowSubrole as String) { return nil }
-        var pid: pid_t = 0
-        guard AXUIElementGetPid(window, &pid) == .success,
+    // S4: resolve a window only after WindowServer confirms a real move and edge drop.
+    // Never hit-test application contents; resolve only focused/main standard windows
+    // of the original owner, and require geometry agreement with the tracked window.
+    func resolveMovedWindow(pid: pid_t, current: CGRect, original: CGRect) -> DraggedWindow? {
+        guard isEnabled, AXIsProcessTrusted(),
               pid > 0, pid != ProcessInfo.processInfo.processIdentifier,
-              let frame = readFrame(window),
-              frame.width >= 180, frame.height >= 90 else { return nil }
-        // 타이틀바의 빈 공간을 드래그한 경우만 추적. 내용물/파일/윈도우 크기조절 제외.
-        // 00Favorite 자체 영역, 신호등 버튼 85pt, 아래쪽 콘텐츠는 감시하지 않습니다.
-        let distanceFromTop = frame.maxY - pointer.y
-        guard distanceFromTop >= -3, distanceFromTop <= 106,
-              pointer.x >= frame.minX + 85, pointer.x <= frame.maxX - 15 else { return nil }
-        return DraggedWindow(element: window, pid: pid, originalFrame: frame)
-    }
-
-    func frameOfDraggedWindow(_ drag: DraggedWindow) -> CGRect? {
-        readFrame(drag.element)
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        var match: AXUIElement?
+        for name in [kAXFocusedWindowAttribute as CFString, kAXMainWindowAttribute as CFString] {
+            var reference: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, name, &reference) == .success,
+                  let raw = reference, CFGetTypeID(raw) == AXUIElementGetTypeID() else { continue }
+            let window = raw as! AXUIElement
+            if let previous = match, CFEqual(previous, window) { continue }
+            AXUIElementSetMessagingTimeout(window, 0.15)
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(window, &owner) == .success, owner == pid,
+                  stringAttribute(window, name: kAXRoleAttribute as CFString) == (kAXWindowRole as String),
+                  stringAttribute(window, name: kAXSubroleAttribute as CFString) == (kAXStandardWindowSubrole as String),
+                  let frame = readFrame(window), FavoriteDragGeometry.sameFrame(frame, current) else { continue }
+            // Two distinct AX windows matching the same bounds are ambiguous: fail closed.
+            if match != nil { return nil }
+            match = window
+        }
+        guard let window = match else { return nil }
+        return DraggedWindow(element: window, pid: pid, originalFrame: original)
     }
 
     func dragTarget(at pointer: CGPoint, current: CGRect) -> (layout: Layout, rect: CGRect)? {
@@ -2910,11 +2873,51 @@ final class FavoriteWindowSnap {
 
 // MARK: - MAGNET-S2R1: 안전한 창 드래그 판별 + 단계별 진단
 // Finder 휠의 CGEventTap은 수정하지 않습니다. AppKit 읽기 전용 전역 마우스 감시만 사용합니다.
+// MARK: - S4 pure geometry (fixture-tested independently of GUI permissions)
+enum FavoriteDragGeometry {
+    static func titleCandidate(_ point: CGPoint, in frame: CGRect) -> Bool {
+        frame.width >= 180 && frame.height >= 90 && frame.contains(point) &&
+        point.y - frame.minY <= 106 &&
+        point.x >= frame.minX + 85 && point.x <= frame.maxX - 15
+    }
+
+    static func sameSize(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.width - b.width) <= 2 && abs(a.height - b.height) <= 2
+    }
+
+    static func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) <= 6 && abs(a.minY - b.minY) <= 6 &&
+        abs(a.width - b.width) <= 6 && abs(a.height - b.height) <= 6
+    }
+
+    static func confirmsMove(original: CGRect, current: CGRect, down: CGPoint, pointer: CGPoint) -> Bool {
+        let dx = current.minX - original.minX, dy = current.minY - original.minY
+        let mx = pointer.x - down.x, my = pointer.y - down.y
+        guard sameSize(original, current), hypot(dx, dy) > 6, hypot(mx, my) > 6 else { return false }
+        // The same window must travel with the pointer, not resize or merely contain a drag.
+        return dx * mx + dy * my > 0 && abs(dx - mx) <= 24 && abs(dy - my) <= 24
+    }
+
+    static func cocoa(_ frame: CGRect, primaryTop: CGFloat) -> CGRect {
+        CGRect(x: frame.minX, y: primaryTop - frame.maxY, width: frame.width, height: frame.height)
+    }
+}
+
 final class FavoriteWindowSnapDrag {
     static let shared = FavoriteWindowSnapDrag()
     private let key = "favorite_magnet_stage2_drag_enabled_v1"
     private var monitor: Any?
-    private var drag: FavoriteWindowSnap.DraggedWindow?
+    private struct ServerWindow {
+        let id: CGWindowID
+        let pid: pid_t
+        let bounds: CGRect
+    }
+    private var initialWindow: ServerWindow?
+    private var downPoint = CGPoint.zero
+    private var ignoredCount = 0
+    private var snapshotCount = 0
+    private var axResolveCount = 0
+    private var maxAXMilliseconds: Double = 0
     private var movedWindow = false
     private var lastSampleTime: TimeInterval = 0
     private var preview: NSPanel?
@@ -2941,6 +2944,7 @@ final class FavoriteWindowSnapDrag {
             "이벤트: 누름 \(downCount) · 드래그 \(draggedCount)",
             "판별: 창 \(candidateCount) · 이동 \(movedCount) · 경계 \(edgeCount)",
             "결과: 미리보기 \(previewCount) · 배치 \(snapCount)",
+            "S4: 제외 \(ignoredCount) · WS 조회 \(snapshotCount) · AX 배치 검증 \(axResolveCount) · 최대 \(Int(maxAXMilliseconds))ms",
             "최근: \(lastStage)"
         ]
     }
@@ -2972,52 +2976,76 @@ final class FavoriteWindowSnapDrag {
     func resetDiagnostics() {
         downCount = 0; draggedCount = 0; candidateCount = 0
         movedCount = 0; edgeCount = 0; previewCount = 0; snapCount = 0
+        ignoredCount = 0; snapshotCount = 0; axResolveCount = 0; maxAXMilliseconds = 0
         lastStage = "진단 초기화 완료"
+    }
+
+    // CGWindow bounds and CGEvent locations use the same global top-left coordinate system.
+    // No window titles, application contents or screen images are read.
+    private func serverWindows() -> [ServerWindow] {
+        snapshotCount += 1
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                    kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return rows.compactMap { row in
+            guard let layer = row[kCGWindowLayer as String] as? NSNumber, layer.intValue == 0,
+                  let number = row[kCGWindowNumber as String] as? NSNumber,
+                  let owner = row[kCGWindowOwnerPID as String] as? NSNumber,
+                  let raw = row[kCGWindowBounds as String] as? [String: Any],
+                  let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary),
+                  !bounds.isEmpty, !bounds.isInfinite else { return nil }
+            return ServerWindow(id: number.uint32Value, pid: owner.int32Value, bounds: bounds)
+        }
+    }
+
+    private var primaryTop: CGFloat {
+        let primary = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == CGMainDisplayID()
+        }
+        return (primary ?? NSScreen.screens.first)?.frame.maxY ?? 0
     }
 
     private func process(_ event: NSEvent) {
         guard isEnabled, FavoriteWindowSnap.shared.isEnabled else { cancelDrag(); return }
-        let pointer = NSEvent.mouseLocation
+        guard let pointer = event.cgEvent?.location else { cancelDrag(); return }
         switch event.type {
         case .leftMouseDown:
             downCount += 1
             cancelDrag()
-            drag = FavoriteWindowSnap.shared.candidateForTitlebarDrag(at: pointer)
-            if drag != nil {
-                candidateCount += 1
-                lastStage = "제목 표시줄 창 확인됨"
-            } else {
-                lastStage = "창 후보 없음 · 제목 표시줄의 빈 곳에서 시도"
+            downPoint = pointer
+            // Front-to-back: never reach through a content window into a titlebar behind it.
+            guard let window = serverWindows().first(where: { $0.bounds.contains(pointer) }),
+                  window.pid != ProcessInfo.processInfo.processIdentifier,
+                  FavoriteDragGeometry.titleCandidate(pointer, in: window.bounds) else {
+                ignoredCount += 1
+                lastStage = "콘텐츠 클릭 제외 · AX 호출 없음"
+                return
             }
-            lastSampleTime = 0
+            initialWindow = window
+            candidateCount += 1
+            lastStage = "창 후보 기록 · 실제 이동 대기"
         case .leftMouseDragged:
             draggedCount += 1
-            // 마우스 Down 시 AX 창 탐색이 실패하는 Chrome에서도 첫 드래그 중 복구.
-            // 단, 이 시점 이후 실제 창 프레임 이동을 관찰해야 정렬할 수 있습니다.
-            if drag == nil {
-                drag = FavoriteWindowSnap.shared.candidateForTitlebarDrag(at: pointer)
-                if drag != nil {
-                    candidateCount += 1
-                    lastStage = "드래그 중 창 후보 복구"
-                }
-            }
-            guard let tracked = drag else { return }
+            guard let initial = initialWindow else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            guard now - lastSampleTime > 0.02 else { return }
+            guard now - lastSampleTime >= 0.033 else { return }
             lastSampleTime = now
-            guard let current = FavoriteWindowSnap.shared.frameOfDraggedWindow(tracked) else {
-                lastStage = "창 프레임 읽기 실패"
+            guard let current = serverWindows().first(where: { $0.id == initial.id && $0.pid == initial.pid }),
+                  FavoriteDragGeometry.sameSize(initial.bounds, current.bounds) else {
+                ignoredCount += 1
+                lastStage = "창 소실 또는 크기 변경 · 제외"
                 cancelDrag()
                 return
             }
-            if !movedWindow && (abs(current.minX - tracked.originalFrame.minX) > 6 ||
-                                abs(current.minY - tracked.originalFrame.minY) > 6) {
+            if !movedWindow && FavoriteDragGeometry.confirmsMove(original: initial.bounds, current: current.bounds,
+                                                                  down: downPoint, pointer: pointer) {
                 movedWindow = true
                 movedCount += 1
-                lastStage = "실제 창 이동 감지됨"
+                lastStage = "WindowServer 실제 창 이동 확인"
             }
-            guard movedWindow else { return } // 파일·텍스트 드래그는 창 위치가 바뀌지 않음
-            guard let target = FavoriteWindowSnap.shared.dragTarget(at: pointer, current: current) else {
+            guard movedWindow else { return }
+            let cocoaPointer = CGPoint(x: pointer.x, y: primaryTop - pointer.y)
+            let frame = FavoriteDragGeometry.cocoa(current.bounds, primaryTop: primaryTop)
+            guard let target = FavoriteWindowSnap.shared.dragTarget(at: cocoaPointer, current: frame) else {
                 hidePreview()
                 return
             }
@@ -3025,12 +3053,29 @@ final class FavoriteWindowSnapDrag {
             showPreview(target.rect, layout: target.layout)
         case .leftMouseUp:
             defer { cancelDrag() }
-            guard movedWindow, let tracked = drag,
-                  let current = FavoriteWindowSnap.shared.frameOfDraggedWindow(tracked),
-                  let target = FavoriteWindowSnap.shared.dragTarget(at: pointer, current: current) else { return }
-            // 유효한 제목 표시줄 드래그로 실제 창이 움직였고 화면 경계에서 놓은 경우에만.
-            // 화면 업데이트가 늦어 미리보기가 마지막 이벤트 전에 뜨지 않아도 배치합니다.
-            if let error = FavoriteWindowSnap.shared.applyDraggedLayout(target.layout, drag: tracked, in: pointer) {
+            guard let initial = initialWindow else { return }
+            guard let current = serverWindows().first(where: { $0.id == initial.id && $0.pid == initial.pid }),
+                  FavoriteDragGeometry.sameSize(initial.bounds, current.bounds),
+                  hypot(current.bounds.minX - initial.bounds.minX, current.bounds.minY - initial.bounds.minY) > 6,
+                  movedWindow || FavoriteDragGeometry.confirmsMove(original: initial.bounds, current: current.bounds,
+                                                                     down: downPoint, pointer: pointer) else {
+                ignoredCount += 1
+                lastStage = "실제 창 이동 없음 · AX 호출 없음"
+                return
+            }
+            let cocoaPointer = CGPoint(x: pointer.x, y: primaryTop - pointer.y)
+            let frame = FavoriteDragGeometry.cocoa(current.bounds, primaryTop: primaryTop)
+            guard let target = FavoriteWindowSnap.shared.dragTarget(at: cocoaPointer, current: frame) else { return }
+            // Only this verified edge-drop path may call AX. No AX during mouse down/drag.
+            axResolveCount += 1
+            let began = ProcessInfo.processInfo.systemUptime
+            defer { maxAXMilliseconds = max(maxAXMilliseconds, (ProcessInfo.processInfo.systemUptime - began) * 1000) }
+            guard let tracked = FavoriteWindowSnap.shared.resolveMovedWindow(pid: initial.pid, current: frame,
+                        original: FavoriteDragGeometry.cocoa(initial.bounds, primaryTop: primaryTop)) else {
+                lastStage = "배치 대상 AX 검증 실패 · 안전하게 취소"
+                return
+            }
+            if let error = FavoriteWindowSnap.shared.applyDraggedLayout(target.layout, drag: tracked, in: cocoaPointer) {
                 lastStage = "창 배치 실패: \(error)"
             } else {
                 snapCount += 1
@@ -3078,7 +3123,7 @@ final class FavoriteWindowSnapDrag {
 
     private func cancelDrag() {
         hidePreview()
-        drag = nil
+        initialWindow = nil
         movedWindow = false
         lastSampleTime = 0
     }
