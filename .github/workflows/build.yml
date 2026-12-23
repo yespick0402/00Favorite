@@ -2,14 +2,14 @@ name: Build 00Favorite App
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, feature/magnet-s4-drag-isolation]
   pull_request:
     branches: [main]
   workflow_dispatch:
 
 # One source of truth: app build identity. Do not duplicate this literal in checks.
 env:
-  FAVORITE_BUILD_ID: FAV-20261206-IMAGE-FORMATS-01-RESIZE
+  FAVORITE_BUILD_ID: FAV-20261223-MAGNET-S4-DRAG-ISOLATION
 
 jobs:
   build:
@@ -85,10 +85,10 @@ jobs:
           assert 'panel.ignoresMouseEvents = true' in src, 'ERROR: preview must be click-through'
           assert 'private var movedWindow = false' in src, 'ERROR: window movement state missing'
           assert 'guard movedWindow else { return }' in src, 'ERROR: preview movement guard missing'
-          assert 'guard movedWindow, let tracked = drag,' in src, 'ERROR: snap movement guard missing'
-          assert 'candidateForTitlebarDrag(at:' in src, 'ERROR: titlebar hit test missing'
+          assert 'movedWindow || FavoriteDragGeometry.confirmsMove' in src, 'ERROR: snap movement guard missing'
+          assert 'FavoriteDragGeometry.titleCandidate(pointer, in: window.bounds)' in src, 'ERROR: initial window guard missing'
           assert '드래그 진단 초기화' in src, 'ERROR: drag diagnostic menu missing'
-          assert '드래그 중 창 후보 복구' in src, 'ERROR: mouse-down miss recovery missing'
+          assert 'candidateForTitlebarDrag' not in src, 'ERROR: repeated AX hit-test reintroduced'
           assert '#selector(toggleWindowSnapDragEnabled)' in src, 'ERROR: menu toggle missing'
           print('MAGNET-S2 passive mouse drag / overlay / wheel isolation: VERIFIED')
           PY_WINDOW_SNAP
@@ -329,6 +329,35 @@ jobs:
           print('ACTIONS RESIZE-01 original isolation / one-or-many images / sizing / batch cancellation: VERIFIED')
           PY_RESIZE
 
+      - name: Verify S4 drag isolation and geometry
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_S4'
+          from pathlib import Path
+          source = Path('Part2.swift').read_text()
+          geometry = source.split('enum FavoriteDragGeometry {', 1)[1].split('final class FavoriteWindowSnapDrag {', 1)[0]
+          drag = source.split('final class FavoriteWindowSnapDrag {', 1)[1].split('final class FavoriteWindowSnapHotKeys', 1)[0]
+          process = drag.split('private func process(_ event: NSEvent)', 1)[1].split('private func showPreview', 1)[0]
+          before, release = process.split('case .leftMouseUp:', 1)
+          assert 'resolveMovedWindow' not in before and 'applyDraggedLayout' not in before
+          assert 'AXUIElementCopyElementAtPosition' not in source
+          assert 'AXUIElement' not in drag
+          assert 'guard let initial = initialWindow else { return }' in before
+          assert 'now - lastSampleTime >= 0.033' in before
+          assert 'CGWindowListCopyWindowInfo' in drag
+          assert 'current = serverWindows().first(where: { $0.id == initial.id && $0.pid == initial.pid })' in before
+          assert release.count('resolveMovedWindow(') == 1
+          assert release.index('dragTarget(') < release.index('resolveMovedWindow(')
+          assert 'initialWindow = nil' in drag
+          assert 'axResolveCount += 1' in release
+          assert 'CGEvent.tapCreate' not in drag
+          assert 'panel.ignoresMouseEvents = true' in drag
+          Path('/tmp/FavoriteDragGeometry.swift').write_text('import Foundation\n' + 'enum FavoriteDragGeometry {' + geometry)
+          PY_S4
+          swiftc /tmp/FavoriteDragGeometry.swift tests/MagnetDragIsolationTests.swift -target arm64-apple-macos14.0 -o /tmp/favorite-drag-tests
+          /tmp/favorite-drag-tests
+
       - name: Verify image conversion routing and HEIF aliases
         shell: bash
         run: |
@@ -383,7 +412,7 @@ jobs:
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>4.8</string>
-            <key>CFBundleVersion</key><string>4819</string>
+            <key>CFBundleVersion</key><string>4820</string>
             <key>FavoriteBuildID</key><string>${FAVORITE_BUILD_ID}</string>
             <key>LSMinimumSystemVersion</key><string>14.0</string>
             <key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -591,6 +620,6 @@ jobs:
       - name: Upload Finished Mac App
         uses: actions/upload-artifact@v4
         with:
-          name: 00Favorite-4.8-IMAGE-FORMATS-01-RESIZE-Mac-ARM64
+          name: 00Favorite-4.8-MAGNET-S4-DRAG-ISOLATION-Mac-ARM64
           path: 00Favorite.zip
           if-no-files-found: error
