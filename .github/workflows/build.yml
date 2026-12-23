@@ -6,24 +6,46 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Runner (Intel cross-build or native Apple Silicon validation)'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26
+          - macos-15
+        default: macos-15-intel
 
 # One source of truth: app build identity. Do not duplicate this literal in checks.
 env:
-  FAVORITE_BUILD_ID: FAV-20261223-MAGNET-S4-DRAG-ISOLATION
+  FAVORITE_BUILD_ID: FAV-20261224-MAGNET-S4-DRAG-ISOLATION
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     permissions:
       contents: read
     steps:
-      - name: Verify native ARM64 runner
+      - name: Identify runner and validation scope
         shell: bash
         run: |
           set -euo pipefail
           sw_vers
-          uname -m
-          test "$(uname -m)" = arm64 || { echo 'ERROR: native Apple Silicon runner required'; exit 1; }
+          HOST_ARCH="$(uname -m)"
+          echo "Host architecture: $HOST_ARCH; app target: arm64"
+          case "$HOST_ARCH" in
+            arm64)
+              echo "ARTIFACT_SUFFIX=NATIVE" >> "$GITHUB_ENV"
+              echo 'Native ARM64 runner: runtime checks enabled.' >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            x86_64)
+              echo "ARTIFACT_SUFFIX=CROSS-INTEL" >> "$GITHUB_ENV"
+              echo 'Intel host: regression executables run as x86_64; ARM64 app and test binaries cross-compile. ARM64 runtime (including bundled FFmpeg) requires a real Apple Silicon Mac.' >> "$GITHUB_STEP_SUMMARY"
+              echo '::notice::Intel host, ARM64 runtime validation pending; cross-compilation does not certify runtime.'
+              ;;
+            *) echo 'ERROR: unexpected host architecture'; exit 1 ;;
+          esac
+          echo "HOST_ARCH=$HOST_ARCH" >> "$GITHUB_ENV"
 
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -364,7 +386,14 @@ jobs:
           Path('/tmp/FavoriteDragGeometry.swift').write_text('import Foundation\nimport CoreGraphics\n' + 'enum FavoriteDragGeometry {' + geometry + '\n' + Path('tests/MagnetDragIsolationTests.swift').read_text())
           PY_S4
           swiftc -parse-as-library /tmp/FavoriteDragGeometry.swift -target arm64-apple-macos14.0 -o /tmp/favorite-drag-tests
-          /tmp/favorite-drag-tests
+          lipo -verify_arch arm64 /tmp/favorite-drag-tests
+          if [ "$HOST_ARCH" = x86_64 ]; then
+            swiftc -parse-as-library /tmp/FavoriteDragGeometry.swift -target x86_64-apple-macos14.0 -o /tmp/favorite-drag-tests-host
+            /tmp/favorite-drag-tests-host
+            echo 'S4 geometry regression: executed on Intel; ARM64 compilation verified.'
+          else
+            /tmp/favorite-drag-tests
+          fi
 
       - name: Verify image conversion routing and HEIF aliases
         shell: bash
@@ -385,7 +414,14 @@ jobs:
           print('HIF alias recognition, shared image routing and verified output: PASS')
           PY_FORMATS
           swiftc ImageFormatConversion.swift tests/ImageFormatConversionTests.swift -target arm64-apple-macos14.0 -o /tmp/favorite-image-format-tests
-          /tmp/favorite-image-format-tests
+          lipo -verify_arch arm64 /tmp/favorite-image-format-tests
+          if [ "$HOST_ARCH" = x86_64 ]; then
+            swiftc ImageFormatConversion.swift tests/ImageFormatConversionTests.swift -target x86_64-apple-macos14.0 -o /tmp/favorite-image-format-tests-host
+            /tmp/favorite-image-format-tests-host
+            echo 'Image conversion regression: executed on Intel; ARM64 compilation verified.'
+          else
+            /tmp/favorite-image-format-tests
+          fi
 
       - name: Preflight - macOS SDK Swift typecheck
         shell: bash
@@ -475,7 +511,12 @@ jobs:
             lipo -archs "$FF_BIN" | grep -qw 'arm64' || return 1
             xattr -cr "$FF_BIN"
             codesign --force --sign - "$FF_BIN" || return 1
-            "$FF_BIN" -version >/dev/null 2>&1 || return 1
+            codesign --verify --strict "$FF_BIN" || return 1
+            if [ "$HOST_ARCH" = arm64 ]; then
+              "$FF_BIN" -version >/dev/null 2>&1 || return 1
+            else
+              echo 'ARM64 FFmpeg binary signature and architecture verified; execution deferred to Apple Silicon.'
+            fi
             return 0
           }
           if fetch_ffmpeg 'https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip'; then
@@ -486,7 +527,11 @@ jobs:
             echo 'ERROR: FFmpeg 다운로드·압축해제·ARM64 실행 검사 실패. 불완전한 앱을 배포하지 않습니다.' >&2
             exit 1
           fi
-          "$FF_BIN" -version | head -n 1
+          if [ "$HOST_ARCH" = arm64 ]; then
+            "$FF_BIN" -version | head -n 1
+          else
+            echo '::notice::ARM64 FFmpeg runtime not tested on Intel.'
+          fi
 
       - name: Bundle official ExifTool 13.64 and verify runtime
         shell: bash
@@ -568,7 +613,7 @@ jobs:
             -o 00Favorite.app/Contents/MacOS/00Favorite \
             -target arm64-apple-macos14.0 -Osize
           strip -x 00Favorite.app/Contents/MacOS/00Favorite
-          lipo -archs 00Favorite.app/Contents/MacOS/00Favorite | grep -qw 'arm64'
+          test "$(lipo -archs 00Favorite.app/Contents/MacOS/00Favorite)" = arm64
           xattr -cr 00Favorite.app
           # 서명이 끝난 다음 앱 리소스를 다시 수정하지 않습니다.
           # 이름·실행 파일·식별자는 앱 내부와 코드 서명에서 반드시 같아야 합니다.
@@ -628,6 +673,6 @@ jobs:
       - name: Upload Finished Mac App
         uses: actions/upload-artifact@v4
         with:
-          name: 00Favorite-4.8-MAGNET-S4-DRAG-ISOLATION-Mac-ARM64
+          name: 00Favorite-4.8-MAGNET-S4-DRAG-ISOLATION-Mac-ARM64-${{ env.ARTIFACT_SUFFIX }}
           path: 00Favorite.zip
           if-no-files-found: error
