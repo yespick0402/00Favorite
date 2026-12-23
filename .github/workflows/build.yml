@@ -386,7 +386,7 @@ jobs:
           Path('/tmp/FavoriteDragGeometry.swift').write_text('import Foundation\nimport CoreGraphics\n' + 'enum FavoriteDragGeometry {' + geometry + '\n' + Path('tests/MagnetDragIsolationTests.swift').read_text())
           PY_S4
           swiftc -parse-as-library /tmp/FavoriteDragGeometry.swift -target arm64-apple-macos14.0 -o /tmp/favorite-drag-tests
-          lipo -verify_arch arm64 /tmp/favorite-drag-tests
+          test "$(lipo -archs /tmp/favorite-drag-tests)" = arm64
           if [ "$HOST_ARCH" = x86_64 ]; then
             swiftc -parse-as-library /tmp/FavoriteDragGeometry.swift -target x86_64-apple-macos14.0 -o /tmp/favorite-drag-tests-host
             /tmp/favorite-drag-tests-host
@@ -414,7 +414,7 @@ jobs:
           print('HIF alias recognition, shared image routing and verified output: PASS')
           PY_FORMATS
           swiftc ImageFormatConversion.swift tests/ImageFormatConversionTests.swift -target arm64-apple-macos14.0 -o /tmp/favorite-image-format-tests
-          lipo -verify_arch arm64 /tmp/favorite-image-format-tests
+          test "$(lipo -archs /tmp/favorite-image-format-tests)" = arm64
           if [ "$HOST_ARCH" = x86_64 ]; then
             swiftc ImageFormatConversion.swift tests/ImageFormatConversionTests.swift -target x86_64-apple-macos14.0 -o /tmp/favorite-image-format-tests-host
             /tmp/favorite-image-format-tests-host
