@@ -13,10 +13,18 @@ env:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: read
     steps:
+      - name: Verify native ARM64 runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          uname -m
+          test "$(uname -m)" = arm64 || { echo 'ERROR: native Apple Silicon runner required'; exit 1; }
+
       - name: Checkout Code
         uses: actions/checkout@v4
 
