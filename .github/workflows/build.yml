@@ -2,7 +2,7 @@ name: Build 00Favorite App
 
 on:
   push:
-    branches: [main, master, feature/magnet-s4-drag-isolation, feature/magnet-s5-directional-displays]
+    branches: [main, master, feature/magnet-s4-drag-isolation, feature/magnet-s5-directional-displays, feature/magnet-s5r1-display-stability]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -18,7 +18,7 @@ on:
 
 # One source of truth: app build identity. Do not duplicate this literal in checks.
 env:
-  FAVORITE_BUILD_ID: FAV-20261224-MAGNET-S5-DIRECTIONAL-DISPLAYS-RESTART
+  FAVORITE_BUILD_ID: FAV-20261224-MAGNET-S5R1-DISPLAY-STABILITY
 
 jobs:
   build:
@@ -215,7 +215,7 @@ jobs:
           # S3-D: repeating standard half-snap keys on an edge crosses to the adjacent display.
           required_repeat = [
               'if layout == .rightHalf || layout == .leftHalf {',
-              'let alreadySnapped = matchesWindowFrame(current, target: target)',
+              'let alreadySnapped = FavoriteRepeatSnapGeometry.canAdvance(',
               'horizontalNeighbor(from: screen, toRight: layout == .rightHalf)',
               'let incoming: Layout = layout == .rightHalf ? .leftHalf : .rightHalf',
               'private func horizontalNeighbor(from current: NSScreen, toRight: Bool)',
@@ -435,6 +435,41 @@ jobs:
             /tmp/favorite-display-tests
           fi
 
+      - name: Verify S5R1 repeat snap and constrained display placement
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_S5R1'
+          from pathlib import Path
+          source = Path('Part2.swift').read_text()
+          settings = Path('MagnetSettings.swift').read_text()
+          apply = source.split('func apply(_ layout: Layout, to processID:', 1)[1].split('struct DraggedWindow', 1)[0]
+          assert 'let previousHalfSnap = lastHalfSnap' in apply and 'lastHalfSnap = nil' in apply
+          assert 'old.pid == pid && CFEqual(old.window, window)' in apply
+          assert 'FavoriteRepeatSnapGeometry.canAdvance(' in apply
+          assert 'return applyHalfSnap(target, to: window' in apply
+          assert 'originals[pid, default: []].append(OriginalWindow(window: window, frame: current))' in apply
+          code = source.split('private func applyHalfSnap(', 1)[1].split('private func stringAttribute(', 1)[0]
+          assert code.index('stagingSize(') < code.index('setFrame(requested')
+          assert 'screenContaining(observed)?.frame == destination.frame' in code
+          assert 'FavoriteRepeatSnapGeometry.isAccepted(' in code
+          assert code.index('guard accepted, let verified = actual') < code.index('lastHalfSnap = HalfSnapRecord(')
+          assert 'requested: requested, actual: verified' in code
+          assert 'displayMoveDiagnostic' in code and '최근 창 이동 진단' in settings
+          assert 'CGEvent.tapCreate' not in code and 'NSEvent.addGlobalMonitor' not in code
+          geometry = source.split('enum FavoriteRepeatSnapGeometry {', 1)[1].split('// MARK: - S5 pure display geometry', 1)[0]
+          Path('/tmp/FavoriteRepeatSnapGeometry.swift').write_text('import Foundation\nimport CoreGraphics\n' + 'enum FavoriteRepeatSnapGeometry {' + geometry + '\n' + Path('tests/MagnetRepeatSnapTests.swift').read_text())
+          print('S5R1 wiring, bounded AX operations, restore isolation and diagnostics: VERIFIED')
+          PY_S5R1
+          swiftc -parse-as-library /tmp/FavoriteRepeatSnapGeometry.swift -target arm64-apple-macos14.0 -o /tmp/favorite-repeat-tests
+          test "$(lipo -archs /tmp/favorite-repeat-tests)" = arm64
+          if [ "$HOST_ARCH" = x86_64 ]; then
+            swiftc -parse-as-library /tmp/FavoriteRepeatSnapGeometry.swift -target x86_64-apple-macos14.0 -o /tmp/favorite-repeat-tests-host
+            /tmp/favorite-repeat-tests-host
+          else
+            /tmp/favorite-repeat-tests
+          fi
+
       - name: Verify image conversion routing and HEIF aliases
         shell: bash
         run: |
@@ -496,7 +531,7 @@ jobs:
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>4.8</string>
-            <key>CFBundleVersion</key><string>4821</string>
+            <key>CFBundleVersion</key><string>4822</string>
             <key>FavoriteBuildID</key><string>${FAVORITE_BUILD_ID}</string>
             <key>LSMinimumSystemVersion</key><string>14.0</string>
             <key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -713,6 +748,6 @@ jobs:
       - name: Upload Finished Mac App
         uses: actions/upload-artifact@v4
         with:
-          name: 00Favorite-4.8-MAGNET-S5-DIRECTIONAL-DISPLAYS-RESTART-Mac-ARM64-${{ env.ARTIFACT_SUFFIX }}
+          name: 00Favorite-4.8-MAGNET-S5R1-DISPLAY-STABILITY-Mac-ARM64-${{ env.ARTIFACT_SUFFIX }}
           path: 00Favorite.zip
           if-no-files-found: error

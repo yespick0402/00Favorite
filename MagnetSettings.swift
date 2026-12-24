@@ -207,6 +207,7 @@ private struct FavoriteMagnetGrid: View {
 struct FavoriteMagnetSettingsView: View {
     @ObservedObject private var prefs = FavoriteMagnetPreferences.shared
     @State private var selected: FavoriteWindowSnap.Layout = .leftHalf
+    @State private var displayDiagnostic = FavoriteWindowSnap.shared.displayMoveDiagnostic
 
     private var groups: [(String, [(FavoriteWindowSnap.Layout, String)])] {
         [
@@ -376,11 +377,30 @@ struct FavoriteMagnetSettingsView: View {
                         .font(.caption2).foregroundColor(.secondary)
                     Text("화면이 끝나는 곳에서는 다른 화면으로 순환하지 않습니다. 별도 다음·이전 디스플레이 명령도 필요하다면 단축키를 직접 지정할 수 있습니다.")
                         .font(.caption2).foregroundColor(.secondary)
+                    GroupBox("최근 창 이동 진단") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(displayDiagnostic)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            HStack {
+                                Button("다시 확인") { displayDiagnostic = FavoriteWindowSnap.shared.displayMoveDiagnostic }
+                                Button("진단 복사") {
+                                    displayDiagnostic = FavoriteWindowSnap.shared.displayMoveDiagnostic
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(displayDiagnostic, forType: .string)
+                                }
+                            }
+                        }.padding(8)
+                    }
                 }
                 .padding(16)
             }
             .frame(maxWidth: .infinity)
         }
-        .onAppear { prefs.notify() }
+        .onAppear {
+            prefs.notify()
+            displayDiagnostic = FavoriteWindowSnap.shared.displayMoveDiagnostic
+        }
     }
 }
