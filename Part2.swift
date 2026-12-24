@@ -2546,15 +2546,28 @@ final class FavoriteWindowSnap {
     private let settingKey = "favorite_magnet_stage1_enabled_v1"
     private var originals: [pid_t: [OriginalWindow]] = [:]
 
+    // S5R1: one verified half-snap record; no event monitor, AX observer or new preferences.
+    private struct HalfSnapRecord {
+        let pid: pid_t
+        let window: AXUIElement
+        let state: FavoriteRepeatSnapGeometry.State
+    }
+    private var lastHalfSnap: HalfSnapRecord?
+    private(set) var displayMoveDiagnostic = "아직 창 이동 기록이 없습니다."
+
     var isEnabled: Bool { UserDefaults.standard.bool(forKey: settingKey) }
 
     func setEnabled(_ value: Bool) {
         UserDefaults.standard.set(value, forKey: settingKey)
+        if !value { lastHalfSnap = nil }
     }
 
     // Finder/Chrome 등 앞쪽 앱의 포커스된 표준 창만 대상으로 삼습니다.
     // 반환값 nil은 성공, 문자열은 사용자에게 표시할 실패 사유입니다.
     func apply(_ layout: Layout, to processID: pid_t?) -> String? {
+        // Consume the previous record even if the new command fails. Never reuse a stale record.
+        let previousHalfSnap = lastHalfSnap
+        lastHalfSnap = nil
         guard isEnabled else { return "창 정렬이 꺼져 있습니다. 메뉴에서 먼저 켜 주세요." }
         guard AXIsProcessTrusted() else {
             return "창 정렬에는 macOS의 '기기 제어 및 데이터 접근(손쉬운 사용)' 승인이 필요합니다.\n시스템 설정에서 00Favorite을 허용한 뒤 다시 실행해 주세요."
@@ -2617,27 +2630,42 @@ final class FavoriteWindowSnap {
             ?? layoutFrame(layout, visible: screen.visibleFrame, current: current)
 
         // MAGNET-S3D: 같은 정렬 키를 반복하면 물리적으로 인접한 모니터로 넘어갑니다.
-        // 1번 오른쪽 절반 + ⌃⌥→ 다시 입력 → 2번 왼쪽 절반.
-        // 2번 왼쪽 절반 + ⌃⌥← 다시 입력 → 1번 오른쪽 절반.
-        // 첫 입력, 단일 모니터, 모니터 바깥 끝에서는 종전 절반 정렬을 유지합니다.
+        // S5R1: compare the verified actual frame, not only the requested size.
+        let record = previousHalfSnap.flatMap { old -> FavoriteRepeatSnapGeometry.State? in
+            old.pid == pid && CFEqual(old.window, window) ? old.state : nil
+        }
+        let alreadySnapped = FavoriteRepeatSnapGeometry.canAdvance(
+            previous: record, layout: layout.rawValue, display: screen.frame,
+            visible: screen.visibleFrame, requested: target, current: current,
+            geometricallySnapped: matchesWindowFrame(current, target: target))
+        var destination = screen
+        var appliedLayout = layout
+
         if layout == .rightHalf || layout == .leftHalf {
-            let alreadySnapped = matchesWindowFrame(current, target: target)
             if alreadySnapped,
                let next = horizontalNeighbor(from: screen, toRight: layout == .rightHalf) {
                 let incoming: Layout = layout == .rightHalf ? .leftHalf : .rightHalf
+                destination = next
+                appliedLayout = incoming
                 target = FavoriteMagnetPreferences.shared.customFrame(incoming, visible: next.visibleFrame)
                     ?? layoutFrame(incoming, visible: next.visibleFrame, current: current)
             }
         } else if layout == .topHalf || layout == .bottomHalf {
-            let alreadySnapped = matchesWindowFrame(current, target: target)
             if alreadySnapped,
                let next = verticalNeighbor(from: screen, toTop: layout == .topHalf) {
                 let incoming: Layout = layout == .topHalf ? .bottomHalf : .topHalf
+                destination = next
+                appliedLayout = incoming
                 target = FavoriteMagnetPreferences.shared.customFrame(incoming, visible: next.visibleFrame)
                     ?? layoutFrame(incoming, visible: next.visibleFrame, current: current)
             }
         }
         if key == nil { originals[pid, default: []].append(OriginalWindow(window: window, frame: current)) }
+        if let edge = halfEdge(appliedLayout) {
+            return applyHalfSnap(target, to: window, pid: pid, current: current,
+                                 source: screen, destination: destination, layout: appliedLayout,
+                                 edge: edge, repeatAccepted: alreadySnapped)
+        }
         return setFrame(target, for: window)
     }
 
@@ -2715,11 +2743,74 @@ final class FavoriteWindowSnap {
         guard let current = readFrame(drag.element),
               let target = dragTarget(at: pointer, current: current),
               target.layout == layout else { return "창을 놓을 때 정렬 영역에서 벗어났습니다." }
+        // A real manual drag invalidates shortcut state; the original restore record is unchanged.
+        lastHalfSnap = nil
         let key = originals[drag.pid]?.firstIndex(where: { CFEqual($0.window, drag.element) })
         if key == nil {
             originals[drag.pid, default: []].append(OriginalWindow(window: drag.element, frame: drag.originalFrame))
         }
         return setFrame(target.rect, for: drag.element)
+    }
+
+    private func halfEdge(_ layout: Layout) -> FavoriteRepeatSnapGeometry.Edge? {
+        switch layout {
+        case .leftHalf: return .left
+        case .rightHalf: return .right
+        case .topHalf: return .top
+        case .bottomHalf: return .bottom
+        default: return nil
+        }
+    }
+
+    private func applyHalfSnap(_ target: CGRect, to window: AXUIElement, pid: pid_t,
+                               current: CGRect, source: NSScreen, destination: NSScreen,
+                               layout: Layout, edge: FavoriteRepeatSnapGeometry.Edge,
+                               repeatAccepted: Bool) -> String? {
+        let crossing = source.frame != destination.frame
+        let requested = target.integral
+        // Shrink before crossing only when necessary. Never grow on the source display.
+        if crossing, var staging = FavoriteRepeatSnapGeometry.stagingSize(current: current, target: requested),
+           let value = AXValueCreate(.cgSize, &staging) {
+            _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
+        }
+        let error = setFrame(requested, for: window)
+        var actual = readFrame(window)
+        // A constrained app may accept a different size. Re-anchor the actual size once
+        // inside the requested display rather than repeatedly requesting an impossible size.
+        if let observed = actual, !matchesWindowFrame(observed, target: requested) {
+            let corrected = FavoriteRepeatSnapGeometry.anchoredFrame(
+                target: requested, actualSize: observed.size, visible: destination.visibleFrame, edge: edge)
+            if !FavoriteRepeatSnapGeometry.samePosition(observed, corrected, tolerance: 4) {
+                var position = CGPoint(x: corrected.minX, y: primaryScreenTop - corrected.maxY)
+                if let value = AXValueCreate(.cgPoint, &position) {
+                    _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+                    actual = readFrame(window)
+                }
+            }
+        }
+        let accepted = actual.map { observed in
+            screenContaining(observed)?.frame == destination.frame &&
+            FavoriteRepeatSnapGeometry.isAccepted(observed, target: requested,
+                                                  visible: destination.visibleFrame, edge: edge)
+        } ?? false
+        let limited = actual.map { !matchesWindowFrame($0, target: requested) } ?? true
+        displayMoveDiagnostic = [
+            "최근 명령: \(layout) · \(crossing ? "화면 이동" : "현재 화면 정렬") · 반복 판정 \(repeatAccepted ? "허용" : "미충족")",
+            "출발: \(NSStringFromRect(source.frame)) → 대상: \(NSStringFromRect(destination.frame))",
+            "요청: \(NSStringFromRect(requested))",
+            "실제: \(actual.map { NSStringFromRect($0) } ?? "읽기 실패")",
+            accepted ? (limited ? "결과: 위치 확인 · 앱 크기 제한 보정" : "결과: 정상 배치") : "결과: 대상 화면/위치 검증 실패",
+            error.map { "AX: " + $0 } ?? "AX: 요청 완료"
+        ].joined(separator: "\n")
+        guard accepted, let verified = actual else {
+            return error ?? "요청한 모니터의 창 위치를 확인하지 못했습니다. 창 정렬 설정의 최근 이동 진단을 확인해 주세요."
+        }
+        // The incoming HALF is recorded, so reversing direction after crossing works.
+        // Manual moves/resizes, different display geometry and changed custom layouts invalidate it.
+        lastHalfSnap = HalfSnapRecord(pid: pid, window: window, state: .init(
+            layout: layout.rawValue, display: destination.frame, visible: destination.visibleFrame,
+            requested: requested, actual: verified))
+        return nil
     }
 
     private func stringAttribute(_ element: AXUIElement, name: CFString) -> String? {
@@ -2881,6 +2972,64 @@ final class FavoriteWindowSnap {
 
 // MARK: - MAGNET-S2R1: 안전한 창 드래그 판별 + 단계별 진단
 // Finder 휠의 CGEventTap은 수정하지 않습니다. AppKit 읽기 전용 전역 마우스 감시만 사용합니다.
+// MARK: - S5R1 repeat-snap geometry (fixture-tested without AppKit)
+enum FavoriteRepeatSnapGeometry {
+    enum Edge { case left, right, top, bottom }
+    struct State {
+        let layout: Int
+        let display: CGRect
+        let visible: CGRect
+        let requested: CGRect
+        let actual: CGRect
+    }
+
+    static func samePosition(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+        abs(a.minX - b.minX) <= tolerance && abs(a.maxY - b.maxY) <= tolerance
+    }
+
+    static func sameFrame(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
+        samePosition(a, b, tolerance: tolerance) &&
+        abs(a.width - b.width) <= tolerance && abs(a.height - b.height) <= tolerance
+    }
+
+    static func canAdvance(previous: State?, layout: Int, display: CGRect, visible: CGRect,
+                           requested: CGRect, current: CGRect, geometricallySnapped: Bool) -> Bool {
+        guard let old = previous, old.layout == layout else { return geometricallySnapped }
+        // Same verified window/half: a manual change or screen/layout change must re-align first.
+        return old.display == display && old.visible == visible &&
+            sameFrame(old.requested, requested, tolerance: 2) &&
+            sameFrame(old.actual, current, tolerance: 4)
+    }
+
+    static func stagingSize(current: CGRect, target: CGRect) -> CGSize? {
+        let width = min(current.width, target.width)
+        let height = min(current.height, target.height)
+        guard width > 0, height > 0,
+              current.width - width > 2 || current.height - height > 2 else { return nil }
+        return CGSize(width: width, height: height)
+    }
+
+    static func anchoredFrame(target: CGRect, actualSize: CGSize, visible: CGRect, edge: Edge) -> CGRect {
+        let width = actualSize.width, height = actualSize.height
+        // For larger-than-usable windows make the title bar accessible. Never pretend
+        // the app accepted a smaller size than the size it actually reported.
+        let wantedX = edge == .right ? target.maxX - width : target.minX
+        let wantedY = edge == .bottom ? target.minY : target.maxY - height
+        let x = min(max(wantedX, visible.minX), max(visible.minX, visible.maxX - width))
+        let y = height > visible.height ? visible.maxY - height
+            : min(max(wantedY, visible.minY), visible.maxY - height)
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    static func isAccepted(_ actual: CGRect, target: CGRect, visible: CGRect, edge: Edge) -> Bool {
+        guard !actual.isEmpty, !visible.isEmpty else { return false }
+        let expected = anchoredFrame(target: target, actualSize: actual.size, visible: visible, edge: edge)
+        let overlap = actual.intersection(visible)
+        return !overlap.isNull && overlap.width > 0 && overlap.height > 0 &&
+            samePosition(actual, expected, tolerance: 24)
+    }
+}
+
 // MARK: - S5 pure display geometry (Cocoa coordinates: positive Y is up)
 enum FavoriteDisplayGeometry {
     enum Direction { case left, right, up, down }
