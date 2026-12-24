@@ -64,7 +64,7 @@ private enum FavoriteAppPrivacyMaintenance {
 }
 
 struct FavoriteSetupCleanupView: View {
-    @Environment(\.dismiss) private var dismiss
+    let onClose: () -> Void
     @State private var inputGranted = CGPreflightListenEventAccess()
     @State private var accessibilityGranted = AXIsProcessTrusted()
     @State private var loginState = FavoriteLaunchAtLogin.statusDescription
@@ -126,7 +126,7 @@ struct FavoriteSetupCleanupView: View {
         } else {
             notes.append("손쉬운 사용은 이미 승인되어 있습니다.")
         }
-        notes.append("Mac에 나타난 시스템 승인창이나 아래 시스템 설정에서 직접 허용한 다음 [상태 다시 확인]을 누르세요.")
+        notes.append("Mac에 나타난 시스템 승인창이나 아래 시스템 설정에서 직접 허용한 다음 [상태 다시 확인]을 누르세요. macOS에서 종료 및 다시 열기를 요청하면 설정 창을 닫지 않고 진행할 수 있습니다.")
         setupMessage = notes.joined(separator: "\n")
         refreshStatus()
     }
@@ -194,7 +194,7 @@ struct FavoriteSetupCleanupView: View {
                         .font(.caption).foregroundColor(.secondary)
                 }
                 Spacer(minLength: 12)
-                Button("닫기") { dismiss() }
+                Button("닫기") { onClose() }
                     .keyboardShortcut(.cancelAction)
                     .disabled(cleaning)
                     .accessibilityLabel("설치·삭제 관리 닫기")
