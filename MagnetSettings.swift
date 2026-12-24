@@ -370,6 +370,10 @@ struct FavoriteMagnetSettingsView: View {
                         .font(.caption2).foregroundColor(.secondary)
                     Text("⌃⌥←: 현재 화면 왼쪽 절반 → 한 번 더 누르면 왼쪽 모니터 오른쪽 절반.")
                         .font(.caption2).foregroundColor(.secondary)
+                    Text("⌃⌥↑: 현재 화면 위쪽 절반 → 한 번 더 누르면 위쪽 모니터 아래쪽 절반.")
+                        .font(.caption2).foregroundColor(.secondary)
+                    Text("⌃⌥↓: 현재 화면 아래쪽 절반 → 한 번 더 누르면 아래쪽 모니터 위쪽 절반.")
+                        .font(.caption2).foregroundColor(.secondary)
                     Text("화면이 끝나는 곳에서는 다른 화면으로 순환하지 않습니다. 별도 다음·이전 디스플레이 명령도 필요하다면 단축키를 직접 지정할 수 있습니다.")
                         .font(.caption2).foregroundColor(.secondary)
                 }

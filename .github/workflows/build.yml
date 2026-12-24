@@ -2,7 +2,7 @@ name: Build 00Favorite App
 
 on:
   push:
-    branches: [main, master, feature/magnet-s4-drag-isolation]
+    branches: [main, master, feature/magnet-s4-drag-isolation, feature/magnet-s5-directional-displays]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -18,7 +18,7 @@ on:
 
 # One source of truth: app build identity. Do not duplicate this literal in checks.
 env:
-  FAVORITE_BUILD_ID: FAV-20261224-MAGNET-S4-DRAG-ISOLATION
+  FAVORITE_BUILD_ID: FAV-20261224-MAGNET-S5-DIRECTIONAL-DISPLAYS-RESTART
 
 jobs:
   build:
@@ -271,17 +271,17 @@ jobs:
           unsafe = [word for word in forbidden if word in source]
           if unsafe:
               raise SystemExit('ERROR: MAINT1 forbidden unsafe operation: ' + ', '.join(unsafe))
-          assert 'FavoriteSetupCleanupView()' in first
+          assert 'FavoriteSetupCleanupView(onClose:' in first
           assert first.count('CGEvent.tapCreate(') == 0
-          # MAINT1-FIX1: the maintenance sheet must have a real, always-visible close action.
-          assert '@Environment(\\.dismiss) private var dismiss' in source, 'ERROR: sheet dismiss environment missing'
-          assert 'Button("닫기") { dismiss() }' in source, 'ERROR: Korean close button missing'
+          # MAINT1-FIX1: the maintenance window must have a real, always-visible close action.
+          assert 'let onClose: () -> Void' in source, 'ERROR: close callback missing'
+          assert 'Button("닫기") { onClose() }' in source, 'ERROR: Korean close button missing'
           assert '.keyboardShortcut(.cancelAction)' in source, 'ERROR: Escape close shortcut missing'
           assert '.accessibilityLabel("설치·삭제 관리 닫기")' in source, 'ERROR: accessible close action missing'
-          assert source.index('Button("닫기") { dismiss() }') < source.index('ScrollView {'), 'ERROR: close must remain outside scroll'
+          assert source.index('Button("닫기") { onClose() }') < source.index('ScrollView {'), 'ERROR: close must remain outside scroll'
           assert 'process.arguments = ["reset", "All", expectedBundleID]' in source, 'ERROR: app-specific privacy reset altered'
           print('MAINT1-FIX1 persistent close button / Escape / permission isolation: VERIFIED')
-          print('MAINT1 targeted consent/reset, safe confirmation and setup sheet: VERIFIED')
+          print('MAINT1 targeted consent/reset, safe confirmation and setup window: VERIFIED')
           PY_FAVORITE_MAINT1
           # Swift 6.1+ rejects as? on opaque CoreFoundation AX types.
           # Read the actual CFTypeID, then cast explicitly; fail early with a clear message.
@@ -395,6 +395,46 @@ jobs:
             /tmp/favorite-drag-tests
           fi
 
+      - name: Verify S5 directional displays and permission restart
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_S5'
+          from pathlib import Path
+          source = Path('Part2.swift').read_text()
+          first = Path('Part1.swift').read_text()
+          setup = Path('SetupCleanup.swift').read_text()
+          settings = Path('MagnetSettings.swift').read_text()
+          repeat = source.split('// MAGNET-S3D: 같은 정렬 키를 반복하면', 1)[1].split('return setFrame(target, for: window)', 1)[0]
+          assert 'verticalNeighbor(from: screen, toTop: layout == .topHalf)' in repeat
+          assert 'let incoming: Layout = layout == .topHalf ? .bottomHalf : .topHalf' in repeat
+          assert repeat.index('verticalNeighbor(') < repeat.index('if key == nil')
+          assert '(.topHalf, Binding(code: 126, modifiers: two, keyLabel: "↑"))' in source
+          assert '(.bottomHalf, Binding(code: 125, modifiers: two, keyLabel: "↓"))' in source
+          assert '한 번 더 누르면 위쪽 모니터 아래쪽 절반' in settings
+          assert '한 번 더 누르면 아래쪽 모니터 위쪽 절반' in settings
+          assert 'showingSetupCleanup' not in first
+          assert 'FavoriteSetupCleanupView(onClose:' in first
+          assert 'Button("설치·삭제 관리 열기…") { ToolWindowManager.shared.showSetupCleanupWindow() }' in first
+          manager = first.split('func showSetupCleanupWindow()', 1)[1].split('func showFolderPermissionsWindow()', 1)[0]
+          assert 'NSWindow(' in manager and 'beginSheet' not in manager and 'runModal' not in manager
+          assert 'for window in [setupCleanupWindow, settingsWindow]' in manager and 'window.close()' in manager
+          termination = source.split('func applicationShouldTerminate(', 1)[1].split('func applicationWillTerminate(', 1)[0]
+          assert 'ToolWindowManager.shared.closeSettingsForTermination()' in termination and 'return .terminateNow' in termination
+          assert 'Button("닫기") { onClose() }' in setup
+          geometry = source.split('enum FavoriteDisplayGeometry {', 1)[1].split('// MARK: - S4 pure geometry', 1)[0]
+          Path('/tmp/FavoriteDisplayGeometry.swift').write_text('import Foundation\nimport CoreGraphics\n' + 'enum FavoriteDisplayGeometry {' + geometry + '\n' + Path('tests/MagnetDirectionalDisplayTests.swift').read_text())
+          print('S5 source wiring, original restore and normal system termination: VERIFIED')
+          PY_S5
+          swiftc -parse-as-library /tmp/FavoriteDisplayGeometry.swift -target arm64-apple-macos14.0 -o /tmp/favorite-display-tests
+          test "$(lipo -archs /tmp/favorite-display-tests)" = arm64
+          if [ "$HOST_ARCH" = x86_64 ]; then
+            swiftc -parse-as-library /tmp/FavoriteDisplayGeometry.swift -target x86_64-apple-macos14.0 -o /tmp/favorite-display-tests-host
+            /tmp/favorite-display-tests-host
+          else
+            /tmp/favorite-display-tests
+          fi
+
       - name: Verify image conversion routing and HEIF aliases
         shell: bash
         run: |
@@ -456,7 +496,7 @@ jobs:
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>4.8</string>
-            <key>CFBundleVersion</key><string>4820</string>
+            <key>CFBundleVersion</key><string>4821</string>
             <key>FavoriteBuildID</key><string>${FAVORITE_BUILD_ID}</string>
             <key>LSMinimumSystemVersion</key><string>14.0</string>
             <key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -673,6 +713,6 @@ jobs:
       - name: Upload Finished Mac App
         uses: actions/upload-artifact@v4
         with:
-          name: 00Favorite-4.8-MAGNET-S4-DRAG-ISOLATION-Mac-ARM64-${{ env.ARTIFACT_SUFFIX }}
+          name: 00Favorite-4.8-MAGNET-S5-DIRECTIONAL-DISPLAYS-RESTART-Mac-ARM64-${{ env.ARTIFACT_SUFFIX }}
           path: 00Favorite.zip
           if-no-files-found: error

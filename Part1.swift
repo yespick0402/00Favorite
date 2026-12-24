@@ -1765,6 +1765,7 @@ class ToolWindowManager {
     var activeWindows: [NSWindow] = []
     var bannerWindow: NSPanel?
     private var settingsWindow: NSWindow?
+    private var setupCleanupWindow: NSWindow?
     static let settingsNavigation = Notification.Name("00Favorite.Settings.Navigate")
     
     func openWindow<V: View>(title: String, view: V, size: NSSize, minSize: NSSize = NSSize(width: 680, height: 500)) {
@@ -1896,6 +1897,40 @@ class ToolWindowManager {
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
+    // S5: an ordinary modeless window must not block system Quit & Reopen.
+    func showSetupCleanupWindow() {
+        if let window = setupCleanupWindow {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 740, height: 680)),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered, defer: false
+        )
+        window.title = "00Favorite — 설치·삭제 관리"
+        window.minSize = NSSize(width: 650, height: 570)
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.contentView = NSHostingView(rootView: FavoriteSetupCleanupView(onClose: { [weak window] in
+            window?.close()
+        }))
+        setupCleanupWindow = window
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func closeSettingsForTermination() {
+        for window in [setupCleanupWindow, settingsWindow].compactMap({ $0 }) {
+            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            window.close()
+        }
+        setupCleanupWindow = nil
+        settingsWindow = nil
+    }
+
     func showFolderPermissionsWindow() {
         // 최초 폴더 접근 안내도 같은 설정창의 고급 설정으로 열립니다.
         showHelpAndSettingsWindow(tab: 3)
@@ -1946,7 +1981,6 @@ struct HelpAndSettingsView: View {
     @State private var launchAtLoginNotice: String = ""
     @State private var wheelMonitorStatus = "확인 전"
     @State private var wheelRecentDiagnostic = "아직 파일 드래그 시도 없음"
-    @State private var showingSetupCleanup = false
     
     let sampleDate: Date = {
         var comp = DateComponents()
@@ -2019,9 +2053,6 @@ struct HelpAndSettingsView: View {
             }
             .padding(14).background(.regularMaterial)
         }
-         .sheet(isPresented: $showingSetupCleanup) {
-             FavoriteSetupCleanupView()
-         }
          .onAppear {
              refreshWheelMonitorStatus()
              refreshLaunchAtLoginStatus()
@@ -2064,7 +2095,7 @@ struct HelpAndSettingsView: View {
                     Text("새 앱 설치 후 권한 요청을 시작하거나, 앱 삭제 전 로그인 항목과 개인정보 보호 권한을 정리합니다. macOS 보안 권한의 최종 승인·해제는 사용자가 확인해야 합니다.")
                         .font(.caption).foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("설치·삭제 관리 열기…") { showingSetupCleanup = true }
+                    Button("설치·삭제 관리 열기…") { ToolWindowManager.shared.showSetupCleanupWindow() }
                         .buttonStyle(.borderedProminent)
                 }
                 .padding(14).background(Color.orange.opacity(0.07), in: RoundedRectangle(cornerRadius: 12))
