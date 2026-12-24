@@ -2628,6 +2628,14 @@ final class FavoriteWindowSnap {
                 target = FavoriteMagnetPreferences.shared.customFrame(incoming, visible: next.visibleFrame)
                     ?? layoutFrame(incoming, visible: next.visibleFrame, current: current)
             }
+        } else if layout == .topHalf || layout == .bottomHalf {
+            let alreadySnapped = matchesWindowFrame(current, target: target)
+            if alreadySnapped,
+               let next = verticalNeighbor(from: screen, toTop: layout == .topHalf) {
+                let incoming: Layout = layout == .topHalf ? .bottomHalf : .topHalf
+                target = FavoriteMagnetPreferences.shared.customFrame(incoming, visible: next.visibleFrame)
+                    ?? layoutFrame(incoming, visible: next.visibleFrame, current: current)
+            }
         }
         if key == nil { originals[pid, default: []].append(OriginalWindow(window: window, frame: current)) }
         return setFrame(target, for: window)
@@ -2791,20 +2799,20 @@ final class FavoriteWindowSnap {
         })
     }
 
-    // 반복 좌우 정렬은 화면의 실제 배치를 따릅니다. 끝에서는 순환하지 않습니다.
-    // 1pt 이하 차이는 같은 x 위치로 취급하여 같은 열의 화면을 잘못 선택하지 않습니다.
+    // S5: choose spatial neighbors using full display frames, not display order.
     private func horizontalNeighbor(from current: NSScreen, toRight: Bool) -> NSScreen? {
-        let other = NSScreen.screens.filter { screen in
-            toRight ? screen.frame.midX > current.frame.midX + 1
-                    : screen.frame.midX < current.frame.midX - 1
-        }
-        return other.min { lhs, rhs in
-            let xA = abs(lhs.frame.midX - current.frame.midX)
-            let xB = abs(rhs.frame.midX - current.frame.midX)
-            if abs(xA - xB) > 1 { return xA < xB }
-            return abs(lhs.frame.midY - current.frame.midY) <
-                   abs(rhs.frame.midY - current.frame.midY)
-        }
+        directionalNeighbor(from: current, direction: toRight ? .right : .left)
+    }
+
+    private func verticalNeighbor(from current: NSScreen, toTop: Bool) -> NSScreen? {
+        directionalNeighbor(from: current, direction: toTop ? .up : .down)
+    }
+
+    private func directionalNeighbor(from current: NSScreen, direction: FavoriteDisplayGeometry.Direction) -> NSScreen? {
+        let screens = NSScreen.screens
+        guard let index = FavoriteDisplayGeometry.neighborIndex(from: current.frame,
+                frames: screens.map { $0.frame }, direction: direction) else { return nil }
+        return screens[index]
     }
 
     private func matchesWindowFrame(_ actual: CGRect, target: CGRect) -> Bool {
@@ -2873,6 +2881,42 @@ final class FavoriteWindowSnap {
 
 // MARK: - MAGNET-S2R1: 안전한 창 드래그 판별 + 단계별 진단
 // Finder 휠의 CGEventTap은 수정하지 않습니다. AppKit 읽기 전용 전역 마우스 감시만 사용합니다.
+// MARK: - S5 pure display geometry (Cocoa coordinates: positive Y is up)
+enum FavoriteDisplayGeometry {
+    enum Direction { case left, right, up, down }
+
+    static func neighborIndex(from current: CGRect, frames: [CGRect], direction: Direction) -> Int? {
+        let tolerance: CGFloat = 1
+        var best: (index: Int, gap: CGFloat, overlap: CGFloat, offset: CGFloat)?
+        for (index, frame) in frames.enumerated() where frame != current && !frame.isEmpty {
+            let gap: CGFloat
+            let overlap: CGFloat
+            let offset: CGFloat
+            switch direction {
+            case .left, .right:
+                gap = direction == .right ? frame.minX - current.maxX : current.minX - frame.maxX
+                overlap = min(frame.maxY, current.maxY) - max(frame.minY, current.minY)
+                offset = abs(frame.midY - current.midY)
+            case .up, .down:
+                gap = direction == .up ? frame.minY - current.maxY : current.minY - frame.maxY
+                overlap = min(frame.maxX, current.maxX) - max(frame.minX, current.minX)
+                offset = abs(frame.midX - current.midX)
+            }
+            // No wrap or diagonal-only jumps. A touching or nearby edge with shared
+            // perpendicular span is required; tolerate sub-point rounding.
+            guard gap >= -tolerance, overlap > tolerance else { continue }
+            let distance = max(0, gap)
+            if let old = best {
+                if distance > old.gap { continue }
+                if distance == old.gap && overlap < old.overlap { continue }
+                if distance == old.gap && overlap == old.overlap && offset >= old.offset { continue }
+            }
+            best = (index, distance, overlap, offset)
+        }
+        return best?.index
+    }
+}
+
 // MARK: - S4 pure geometry (fixture-tested independently of GUI permissions)
 enum FavoriteDragGeometry {
     static func titleCandidate(_ point: CGPoint, in frame: CGRect) -> Bool {
@@ -3969,6 +4013,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.runModal()
+    }
+
+    // S5: allow macOS permission-change Quit & Reopen via normal termination.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        ToolWindowManager.shared.closeSettingsForTermination()
+        return .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
