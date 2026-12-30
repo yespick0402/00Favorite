@@ -2,7 +2,7 @@ name: Build 00Favorite App
 
 on:
   push:
-    branches: [main, master, feature/magnet-s4-drag-isolation, feature/magnet-s5-directional-displays, feature/magnet-s5r1-display-stability]
+    branches: [main, master, feature/magnet-s4-drag-isolation, feature/magnet-s5-directional-displays, feature/magnet-s5r1-display-stability, feature/magnet-s5r2-repeat-navigation]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -18,7 +18,7 @@ on:
 
 # One source of truth: app build identity. Do not duplicate this literal in checks.
 env:
-  FAVORITE_BUILD_ID: FAV-20261224-MAGNET-S5R1-DISPLAY-STABILITY
+  FAVORITE_BUILD_ID: FAV-20261230-MAGNET-S5R2-REPEAT-NAVIGATION
 
 jobs:
   build:
@@ -450,10 +450,10 @@ jobs:
           assert 'return applyHalfSnap(target, to: window' in apply
           assert 'originals[pid, default: []].append(OriginalWindow(window: window, frame: current))' in apply
           code = source.split('private func applyHalfSnap(', 1)[1].split('private func stringAttribute(', 1)[0]
-          assert code.index('stagingSize(') < code.index('setFrame(requested')
+          assert 'FavoriteRepeatSnapGeometry.place(' in code
           assert 'screenContaining(observed)?.frame == destination.frame' in code
-          assert 'FavoriteRepeatSnapGeometry.isAccepted(' in code
-          assert code.index('guard accepted, let verified = actual') < code.index('lastHalfSnap = HalfSnapRecord(')
+          assert 'let accepted = placement.accepted' in code
+          assert code.index('if let verified = actual, accepted || pending') < code.index('lastHalfSnap = HalfSnapRecord(')
           assert 'requested: requested, actual: verified' in code
           assert 'displayMoveDiagnostic' in code and '최근 창 이동 진단' in settings
           assert 'CGEvent.tapCreate' not in code and 'NSEvent.addGlobalMonitor' not in code
@@ -468,6 +468,39 @@ jobs:
             /tmp/favorite-repeat-tests-host
           else
             /tmp/favorite-repeat-tests
+          fi
+
+      - name: Verify S5R2 orthogonal repeat navigation and AX placement simulation
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY_S5R2'
+          from pathlib import Path
+          source = Path('Part2.swift').read_text()
+          apply = source.split('func apply(_ layout: Layout, to processID:', 1)[1].split('struct DraggedWindow', 1)[0]
+          assert 'edge: halfEdge(layout)' in apply
+          assert 'if alreadySnapped,' in apply
+          assert apply.index('verticalNeighbor(') < apply.index('if key == nil')
+          code = source.split('private func applyHalfSnap(', 1)[1].split('private func stringAttribute(', 1)[0]
+          assert 'allowUnchangedConstrained: repeatAccepted && !crossing' in code
+          assert 'let pending = !accepted && !crossing && placement.didWrite' in code
+          assert 'guard accepted else' in code and 'placement.attempts' in code
+          geometry = source.split('enum FavoriteRepeatSnapGeometry {', 1)[1].split('// MARK: - S5 pure display geometry', 1)[0]
+          assert 'for attempt in 1...2' in geometry
+          assert geometry.index('if let size = stagingSize(') < geometry.index('writePosition(landing)')
+          assert 'if old.pending' in geometry
+          assert 'return belongsToDisplay(frame) && isAccepted(' in geometry
+          assert 'CGEvent.tapCreate' not in code and 'NSEvent.addGlobalMonitor' not in code
+          Path('/tmp/FavoriteRepeatNavigation.swift').write_text('import Foundation\nimport CoreGraphics\n' + 'enum FavoriteRepeatSnapGeometry {' + geometry + '\n' + Path('tests/MagnetRepeatNavigationTests.swift').read_text())
+          print('S5R2 repeat-press wiring and bounded same-screen staging: VERIFIED')
+          PY_S5R2
+          swiftc -parse-as-library /tmp/FavoriteRepeatNavigation.swift -target arm64-apple-macos14.0 -o /tmp/favorite-navigation-tests
+          test "$(lipo -archs /tmp/favorite-navigation-tests)" = arm64
+          if [ "$HOST_ARCH" = x86_64 ]; then
+            swiftc -parse-as-library /tmp/FavoriteRepeatNavigation.swift -target x86_64-apple-macos14.0 -o /tmp/favorite-navigation-tests-host
+            /tmp/favorite-navigation-tests-host
+          else
+            /tmp/favorite-navigation-tests
           fi
 
       - name: Verify image conversion routing and HEIF aliases
@@ -531,7 +564,7 @@ jobs:
             <key>CFBundleIconFile</key><string>AppIcon</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>4.8</string>
-            <key>CFBundleVersion</key><string>4822</string>
+            <key>CFBundleVersion</key><string>4823</string>
             <key>FavoriteBuildID</key><string>${FAVORITE_BUILD_ID}</string>
             <key>LSMinimumSystemVersion</key><string>14.0</string>
             <key>LSArchitecturePriority</key><array><string>arm64</string></array>
@@ -748,6 +781,6 @@ jobs:
       - name: Upload Finished Mac App
         uses: actions/upload-artifact@v4
         with:
-          name: 00Favorite-4.8-MAGNET-S5R1-DISPLAY-STABILITY-Mac-ARM64-${{ env.ARTIFACT_SUFFIX }}
+          name: 00Favorite-4.8-MAGNET-S5R2-REPEAT-NAVIGATION-Mac-ARM64-${{ env.ARTIFACT_SUFFIX }}
           path: 00Favorite.zip
           if-no-files-found: error
