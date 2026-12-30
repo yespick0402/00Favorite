@@ -2637,7 +2637,8 @@ final class FavoriteWindowSnap {
         let alreadySnapped = FavoriteRepeatSnapGeometry.canAdvance(
             previous: record, layout: layout.rawValue, display: screen.frame,
             visible: screen.visibleFrame, requested: target, current: current,
-            geometricallySnapped: matchesWindowFrame(current, target: target))
+            geometricallySnapped: matchesWindowFrame(current, target: target),
+            edge: halfEdge(layout))
         var destination = screen
         var appliedLayout = layout
 
@@ -2768,48 +2769,58 @@ final class FavoriteWindowSnap {
                                repeatAccepted: Bool) -> String? {
         let crossing = source.frame != destination.frame
         let requested = target.integral
-        // Shrink before crossing only when necessary. Never grow on the source display.
-        if crossing, var staging = FavoriteRepeatSnapGeometry.stagingSize(current: current, target: requested),
-           let value = AXValueCreate(.cgSize, &staging) {
-            _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
-        }
-        let error = setFrame(requested, for: window)
-        var actual = readFrame(window)
-        // A constrained app may accept a different size. Re-anchor the actual size once
-        // inside the requested display rather than repeatedly requesting an impossible size.
-        if let observed = actual, !matchesWindowFrame(observed, target: requested) {
-            let corrected = FavoriteRepeatSnapGeometry.anchoredFrame(
-                target: requested, actualSize: observed.size, visible: destination.visibleFrame, edge: edge)
-            if !FavoriteRepeatSnapGeometry.samePosition(observed, corrected, tolerance: 4) {
-                var position = CGPoint(x: corrected.minX, y: primaryScreenTop - corrected.maxY)
-                if let value = AXValueCreate(.cgPoint, &position) {
-                    _ = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
-                    actual = readFrame(window)
-                }
-            }
-        }
-        let accepted = actual.map { observed in
-            screenContaining(observed)?.frame == destination.frame &&
-            FavoriteRepeatSnapGeometry.isAccepted(observed, target: requested,
-                                                  visible: destination.visibleFrame, edge: edge)
-        } ?? false
+        var axResults: [String] = []
+        // S5R2: a half-to-half transition may shrink one axis and grow the other.
+        // Stage the shrinking axis even on the SAME screen, then move, grow and anchor.
+        let placement = FavoriteRepeatSnapGeometry.place(
+            current: current, target: requested, visible: destination.visibleFrame, edge: edge,
+            allowUnchangedConstrained: repeatAccepted && !crossing,
+            belongsToDisplay: { [self] observed in
+                screenContaining(observed)?.frame == destination.frame
+            },
+            read: { [self] in readFrame(window) },
+            resize: { size in
+                var value = size
+                guard let axValue = AXValueCreate(.cgSize, &value) else { return false }
+                let result = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, axValue)
+                axResults.append("size=\(result.rawValue)")
+                return result == .success
+            },
+            move: { [self] point in
+                var position = CGPoint(x: point.x, y: primaryScreenTop - point.y)
+                guard let axValue = AXValueCreate(.cgPoint, &position) else { return false }
+                let result = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, axValue)
+                axResults.append("position=\(result.rawValue)")
+                return result == .success
+            })
+        let actual = placement.actual
+        let accepted = placement.accepted
         let limited = actual.map { !matchesWindowFrame($0, target: requested) } ?? true
+        // A first local snap may settle after AX returns. Only arm a deferred record
+        // when a write succeeded and the SAME display still owns the observed window.
+        let pending = !accepted && !crossing && placement.didWrite &&
+            actual.map { screenContaining($0)?.frame == destination.frame } == true
         displayMoveDiagnostic = [
             "최근 명령: \(layout) · \(crossing ? "화면 이동" : "현재 화면 정렬") · 반복 판정 \(repeatAccepted ? "허용" : "미충족")",
             "출발: \(NSStringFromRect(source.frame)) → 대상: \(NSStringFromRect(destination.frame))",
+            "변경 전: \(NSStringFromRect(current))",
             "요청: \(NSStringFromRect(requested))",
             "실제: \(actual.map { NSStringFromRect($0) } ?? "읽기 실패")",
-            accepted ? (limited ? "결과: 위치 확인 · 앱 크기 제한 보정" : "결과: 정상 배치") : "결과: 대상 화면/위치 검증 실패",
-            error.map { "AX: " + $0 } ?? "AX: 요청 완료"
+            "배치 시도: \(placement.attempts)회 · \(placement.staged ? "축소 선행" : "축소 불필요")",
+            accepted ? (limited ? "결과: 위치 확인 · 앱 크기 제한 보정" : "결과: 정상 배치")
+                : (pending ? "결과: 배치 미확정 · 다음 입력에서 재검증" : "결과: 대상 화면/위치 검증 실패"),
+            "AX: " + axResults.joined(separator: ", ")
         ].joined(separator: "\n")
-        guard accepted, let verified = actual else {
-            return error ?? "요청한 모니터의 창 위치를 확인하지 못했습니다. 창 정렬 설정의 최근 이동 진단을 확인해 주세요."
+        if let verified = actual, accepted || pending {
+            lastHalfSnap = HalfSnapRecord(pid: pid, window: window, state: .init(
+                layout: layout.rawValue, display: destination.frame, visible: destination.visibleFrame,
+                requested: requested, actual: verified, pending: pending))
         }
-        // The incoming HALF is recorded, so reversing direction after crossing works.
-        // Manual moves/resizes, different display geometry and changed custom layouts invalidate it.
-        lastHalfSnap = HalfSnapRecord(pid: pid, window: window, state: .init(
-            layout: layout.rawValue, display: destination.frame, visible: destination.visibleFrame,
-            requested: requested, actual: verified))
+        guard accepted else {
+            return pending
+                ? "창 위치 반영을 아직 확인하지 못했습니다. 같은 방향키로 다시 확인해 주세요."
+                : "요청한 모니터의 창 위치를 확인하지 못했습니다. 최근 창 이동 진단을 확인해 주세요."
+        }
         return nil
     }
 
@@ -2981,6 +2992,7 @@ enum FavoriteRepeatSnapGeometry {
         let visible: CGRect
         let requested: CGRect
         let actual: CGRect
+        var pending: Bool = false
     }
 
     static func samePosition(_ a: CGRect, _ b: CGRect, tolerance: CGFloat) -> Bool {
@@ -2993,12 +3005,19 @@ enum FavoriteRepeatSnapGeometry {
     }
 
     static func canAdvance(previous: State?, layout: Int, display: CGRect, visible: CGRect,
-                           requested: CGRect, current: CGRect, geometricallySnapped: Bool) -> Bool {
+                           requested: CGRect, current: CGRect, geometricallySnapped: Bool,
+                           edge: Edge? = nil) -> Bool {
         guard let old = previous, old.layout == layout else { return geometricallySnapped }
-        // Same verified window/half: a manual change or screen/layout change must re-align first.
-        return old.display == display && old.visible == visible &&
-            sameFrame(old.requested, requested, tolerance: 2) &&
-            sameFrame(old.actual, current, tolerance: 4)
+        guard old.display == display, old.visible == visible,
+              sameFrame(old.requested, requested, tolerance: 2) else { return false }
+        if old.pending {
+            // Never advance on an unverified unchanged frame, nor merely because a key
+            // was pressed twice. The delayed actual geometry must now prove alignment.
+            guard let edge, !sameFrame(old.actual, current, tolerance: 4) else { return false }
+            return isAccepted(current, target: requested, visible: visible, edge: edge)
+        }
+        // A manual change to a verified frame must re-align first.
+        return sameFrame(old.actual, current, tolerance: 4)
     }
 
     static func stagingSize(current: CGRect, target: CGRect) -> CGSize? {
@@ -3019,6 +3038,80 @@ enum FavoriteRepeatSnapGeometry {
         let y = height > visible.height ? visible.maxY - height
             : min(max(wantedY, visible.minY), visible.maxY - height)
         return CGRect(x: x, y: y, width: width, height: height)
+    }
+
+    struct Placement {
+        let actual: CGRect?
+        let accepted: Bool
+        let didWrite: Bool
+        let attempts: Int
+        let staged: Bool
+    }
+
+    // Injectable AX operations make the actual S5R2 placement sequence testable.
+    // Points are Cocoa top-left (minX, maxY); no polling, timers or global hooks.
+    static func place(current: CGRect, target: CGRect, visible: CGRect, edge: Edge,
+                      allowUnchangedConstrained: Bool = false,
+                      belongsToDisplay: (CGRect) -> Bool, read: () -> CGRect?,
+                      resize: (CGSize) -> Bool, move: (CGPoint) -> Bool) -> Placement {
+        var observed: CGRect? = current
+        var didWrite = false
+        var staged = false
+        func writeSize(_ size: CGSize) {
+            if resize(size) { didWrite = true }
+        }
+        func writePosition(_ frame: CGRect) {
+            if move(CGPoint(x: frame.minX, y: frame.maxY)) { didWrite = true }
+        }
+        func verified(_ frame: CGRect?) -> Bool {
+            guard let frame else { return false }
+            // An unchanged orthogonal half is not proof that the new half was applied.
+            guard allowUnchangedConstrained || !sameFrame(frame, current, tolerance: 4) ||
+                    sameFrame(frame, target, tolerance: 24) else { return false }
+            return belongsToDisplay(frame) && isAccepted(frame, target: target, visible: visible, edge: edge)
+        }
+
+        // At most two attempts, each with a single stage, landing, final resize and anchor.
+        // The retry lands in the safe interior if the OS clamped the original movement.
+        for attempt in 1...2 {
+            let before = observed ?? current
+            if let size = stagingSize(current: before, target: target) {
+                staged = true
+                writeSize(size)
+                observed = read()
+            }
+            let size = (observed ?? before).size
+            let landing: CGRect
+            if attempt == 1 {
+                // Land at the final top-left, not the pre-shrunk bottom/right edge;
+                // otherwise growth can be blocked by the display boundary.
+                landing = anchoredFrame(target: target, actualSize: size, visible: visible, edge: .left)
+            } else {
+                let center = CGRect(x: visible.midX - target.width / 2,
+                                    y: visible.midY - target.height / 2,
+                                    width: target.width, height: target.height)
+                landing = anchoredFrame(target: center, actualSize: size, visible: visible, edge: .left)
+            }
+            writePosition(landing)
+            writeSize(target.size)
+            observed = read()
+            if let frame = observed {
+                let anchored = anchoredFrame(target: target, actualSize: frame.size, visible: visible, edge: edge)
+                if !samePosition(frame, anchored, tolerance: 4) || !belongsToDisplay(frame) {
+                    writePosition(anchored)
+                    observed = read()
+                }
+            } else {
+                // One final explicit position if AX did not return a frame yet.
+                writePosition(target)
+                observed = read()
+            }
+            if verified(observed) {
+                return Placement(actual: observed, accepted: true, didWrite: didWrite,
+                                 attempts: attempt, staged: staged)
+            }
+        }
+        return Placement(actual: observed, accepted: false, didWrite: didWrite, attempts: 2, staged: staged)
     }
 
     static func isAccepted(_ actual: CGRect, target: CGRect, visible: CGRect, edge: Edge) -> Bool {
