@@ -377,6 +377,8 @@ struct FavoriteMagnetSettingsView: View {
                         .font(.caption2).foregroundColor(.secondary)
                     Text("화면이 끝나는 곳에서는 다른 화면으로 순환하지 않습니다. 별도 다음·이전 디스플레이 명령도 필요하다면 단축키를 직접 지정할 수 있습니다.")
                         .font(.caption2).foregroundColor(.secondary)
+                    Text("방향을 바꾸면 먼저 현재 화면에서 해당 절반으로 정렬합니다. 같은 방향키를 다시 누르면 인접 모니터로 이동합니다.")
+                        .font(.caption2).foregroundColor(.secondary)
                     GroupBox("최근 창 이동 진단") {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(displayDiagnostic)
