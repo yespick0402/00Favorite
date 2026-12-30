@@ -480,7 +480,8 @@ jobs:
           apply = source.split('func apply(_ layout: Layout, to processID:', 1)[1].split('struct DraggedWindow', 1)[0]
           assert 'edge: halfEdge(layout)' in apply
           assert 'if alreadySnapped,' in apply
-          assert apply.index('verticalNeighbor(') < apply.index('if key == nil')
+          repeat = apply.split('// MAGNET-S3D: 같은 정렬 키를 반복하면', 1)[1]
+          assert repeat.index('verticalNeighbor(') < repeat.index('if key == nil')
           code = source.split('private func applyHalfSnap(', 1)[1].split('private func stringAttribute(', 1)[0]
           assert 'allowUnchangedConstrained: repeatAccepted && !crossing' in code
           assert 'let pending = !accepted && !crossing && placement.didWrite' in code
